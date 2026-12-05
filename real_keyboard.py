@@ -27,6 +27,7 @@ import mujoco
 import numpy as np
 
 from environment import ArmEnvironment, tcp_pose_at
+from feetech_gripper import GripperBridge, load_calibration as load_gripper_calibration
 from main import HELP as SIM_HELP, KeyboardViewer
 from so101_leader import (DEFAULT_SIGNS, DEFAULT_TRAVEL_DEG, LeaderReader, absolute_joint_target,
                           joint_target, load_absolute_points)
@@ -179,7 +180,8 @@ class Bus:
 def show_measured(env, q, dq):
     env.data.qpos[env.qids] = q
     env.data.qvel[env.dofs] = dq
-    env.data.qpos[env.gripper_q] = OPEN_ANGLE if env.gripper_open else CLOSE_ANGLE
+    env.data.qpos[env.gripper_q] = getattr(
+        env, 'real_gripper_angle', OPEN_ANGLE if env.gripper_open else CLOSE_ANGLE)
     mujoco.mj_forward(env.model, env.data)
 
 
@@ -289,6 +291,7 @@ class Session:
         self.home_results = queue.Queue()
         self.last_compensation_at = None
         self.leader = None
+        self.gripper = None
         self.leader_anchor = None
         self.input_at = time.monotonic()
         self.thread = threading.Thread(target=self.run, name='r1-control', daemon=True)
@@ -341,6 +344,24 @@ class Session:
     def cancel_home_planning(self):
         self.home_generation += 1
         self.home_pending = False
+
+    def update_gripper(self):
+        measured = self.gripper.sample()
+        requested = self.leader.gripper_sample()
+        if measured is None or requested is None:
+            raise TimeoutError('夹爪或主臂夹爪反馈超时，停止遥操作')
+        follow = not self.env.paused and glfw.KEY_SPACE in self.control.keys
+        self.gripper.command(requested, follow)
+        now = time.monotonic()
+        if (follow != getattr(self, '_gripper_follow_logged', None) or
+                (follow and now - getattr(self, '_gripper_log_at', 0.) >= 1.)):
+            print(f'夹爪：{"跟随" if follow else "保持"}；主臂目标 {requested:.1%}，'
+                  f'从臂实测 {measured:.1%}', flush=True)
+            self._gripper_follow_logged = follow
+            self._gripper_log_at = now
+        self.env.real_gripper_angle = CLOSE_ANGLE + measured * (OPEN_ANGLE - CLOSE_ANGLE)
+        self.env.gripper_open = measured >= .5
+        self.env.data.qpos[self.env.gripper_q] = self.env.real_gripper_angle
 
     def request_home(self, bus):
         if self.home_pending or self.env.zero_return is not None:
@@ -467,6 +488,8 @@ class Session:
             if e.paused or glfw.KEY_SPACE not in c.keys:
                 self.release_leader()
             self.tick_timings['leader_update_ms'] = 1000 * (time.monotonic() - leader_started)
+            if self.gripper is not None:
+                self.update_gripper()
         elif not self.home_pending:
             c.controls(e.motors.command_period)
         if e.paused or self.home_pending:
@@ -514,7 +537,8 @@ class Session:
         bus = None
         try:
             if getattr(self.args, 'leader_port', None):
-                self.leader = LeaderReader(self.args.leader_python, self.args.leader_port, self.args.leader_calib)
+                self.leader = LeaderReader(self.args.leader_python, self.args.leader_port, self.args.leader_calib,
+                                           use_file_calib=getattr(self.args, 'leader_use_file_calib', False))
                 deadline = time.monotonic() + 15.
                 while self.leader.sample() is None:
                     if self.stop_event.is_set():
@@ -523,6 +547,17 @@ class Session:
                         raise RuntimeError('未收到 SO-101 主臂角度，请检查串口、LeRobot 环境和标定')
                     self.stop_event.wait(.02)
                 self.control.joint_status = 'Hold SPACE to follow'
+            if getattr(self.args, 'gripper_port', None):
+                self.gripper = GripperBridge(self.args.leader_python, self.args.gripper_port,
+                                              self.args.gripper_calib)
+                deadline = time.monotonic() + 10.
+                while self.gripper.sample() is None:
+                    if self.stop_event.is_set():
+                        return
+                    if self.gripper.process.poll() is not None or time.monotonic() >= deadline:
+                        raise RuntimeError('未收到真机夹爪反馈，请检查串口、端点标定和供电')
+                    self.stop_event.wait(.02)
+                print('真机夹爪已连接：随 Space 跟随 SO-101 夹爪，松开保持', flush=True)
             if self.args.hardware:
                 bus = Bus(self.args.bridge, self.args.port, self.args.calib,
                           timeout=self.args.feedback_timeout, joint_limits=self.env.limits)
@@ -581,6 +616,8 @@ class Session:
             except Exception as exc:
                 self.error = self.error or f'总线关闭失败：{exc}'
             finally:
+                if self.gripper is not None:
+                    self.gripper.close()
                 if self.leader is not None:
                     self.leader.close()
                 self.ready.set()
@@ -709,6 +746,10 @@ def parse_args(argv=None):
     parser.add_argument('--leader-mapping', choices=('relative', 'absolute'), default='relative',
                         help='主臂跟随方式，默认 relative')
     parser.add_argument('--leader-map', type=Path, help='绝对映射的五轴两点参考 JSON，角度单位为度')
+    parser.add_argument('--gripper-port', help='R1-7A 外接 STS3215 夹爪串口')
+    parser.add_argument('--gripper-calib', type=Path, help='真机夹爪闭合/张开原始位置标定 JSON')
+    parser.add_argument('--leader-use-file-calib', action='store_true',
+                        help='显式允许文件与主臂电机标定不一致，按指定文件解释主臂角度')
     parser.add_argument('--leader-python', default=sys.executable, help='已安装 LeRobot 的 Python')
     parser.add_argument('--leader-calib', type=Path, default=Path.home() /
                         '.cache/huggingface/lerobot/calibration/teleoperators/so_leader/7vb_leader_arm.json')
@@ -737,6 +778,22 @@ def parse_args(argv=None):
         parser.error('--feedback-timeout 不能超过0.5秒')
     if args.mode == 'sync' and not args.hardware:
         parser.error('--mode sync 需要 --hardware；纯仿真使用 --mode sim')
+    if args.gripper_port or args.gripper_calib:
+        if not (args.hardware and args.mode == 'sync' and args.leader_port
+                and args.gripper_port and args.gripper_calib):
+            parser.error('真机夹爪跟随需要 sync、hardware、leader-port、gripper-port 和 gripper-calib')
+        args.gripper_calib = args.gripper_calib.expanduser().resolve()
+        try:
+            load_gripper_calibration(args.gripper_calib)
+        except (OSError, ValueError, TypeError) as exc:
+            parser.error(f'夹爪标定无效：{exc}')
+        if not os.path.exists(args.gripper_port):
+            parser.error(f'夹爪串口不存在：{args.gripper_port}')
+        for port in (args.port, args.leader_port):
+            if os.path.exists(port) and os.path.samefile(port, args.gripper_port):
+                parser.error('从臂夹爪、机械臂和主臂必须使用不同串口')
+    if args.leader_use_file_calib and not args.leader_port:
+        parser.error('--leader-use-file-calib 需要 --leader-port')
     if args.ik_highest:
         args.auto_ik = True
     args.leader_absolute_points = None

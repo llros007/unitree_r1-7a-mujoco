@@ -39,7 +39,7 @@ def load_absolute_points(path=None):
     return np.deg2rad(points)
 
 
-def stream_angles(port, calibration_file):
+def stream_angles(port, calibration_file, use_file_calib=False):
     # Only the reader subprocess needs the LeRobot environment.
     from lerobot.motors import Motor, MotorCalibration, MotorNormMode
     from lerobot.motors.feetech import FeetechMotorsBus
@@ -54,12 +54,20 @@ def stream_angles(port, calibration_file):
     try:
         bus.connect()
         if not bus.is_calibrated:
-            raise RuntimeError('leader motor calibration differs from the supplied file')
+            if not use_file_calib:
+                raise RuntimeError('leader motor calibration differs from the supplied file')
+            print('主臂电机标定与文件不一致，已显式选择按指定文件解释读数，请核对方向与角度。',
+                  file=sys.stderr, flush=True)
         for name in MOTORS:
             bus.write('Torque_Enable', name, 0)
         while True:
             angles = bus.sync_read('Present_Position', num_retry=2)
-            print(json.dumps([float(angles[name]) for name in MOTORS[:5]]), flush=True)
+            gripper = entries['gripper']
+            span_deg = (gripper['range_max'] - gripper['range_min']) * 360 / 4095
+            if span_deg <= 0:
+                raise ValueError('主臂夹爪标定行程无效')
+            opening = float(np.clip(.5 + angles['gripper'] / span_deg, 0, 1))
+            print(json.dumps([float(angles[name]) for name in MOTORS[:5]] + [opening]), flush=True)
             time.sleep(.02)
     finally:
         if bus.is_connected:
@@ -67,8 +75,11 @@ def stream_angles(port, calibration_file):
 
 
 class LeaderReader:
-    def __init__(self, python, port, calibration):
-        self.process = subprocess.Popen([python, '-u', str(Path(__file__).resolve()), port, str(calibration)],
+    def __init__(self, python, port, calibration, use_file_calib=False):
+        command = [python, '-u', str(Path(__file__).resolve()), port, str(calibration)]
+        if use_file_calib:
+            command.append('--use-file-calib')
+        self.process = subprocess.Popen(command,
                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
         self.latest = None
         self.thread = threading.Thread(target=self._read, daemon=True, name='so101-feedback')
@@ -78,8 +89,10 @@ class LeaderReader:
         for line in self.process.stdout:
             try:
                 q = np.asarray(json.loads(line), dtype=float)
-                if q.shape == (5,) and np.isfinite(q).all():
-                    self.latest = time.monotonic(), np.deg2rad(q)
+                if q.shape in ((5,), (6,)) and np.isfinite(q).all():
+                    opening = float(q[5]) if len(q) == 6 else None
+                    if opening is None or 0 <= opening <= 1:
+                        self.latest = time.monotonic(), np.deg2rad(q[:5]), opening
             except (ValueError, TypeError):
                 continue
 
@@ -87,6 +100,11 @@ class LeaderReader:
         latest = self.latest
         if latest is not None and self.process.poll() is None and time.monotonic() - latest[0] < STALE_SECONDS:
             return latest[1]
+        return None
+
+    def gripper_sample(self):
+        if self.sample() is not None:
+            return self.latest[2]
         return None
 
     def close(self):
@@ -140,4 +158,11 @@ def guard_joint_target(env, requested, speed_rad_s):
 
 
 if __name__ == '__main__':
-    stream_angles(*sys.argv[1:])
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('port')
+    parser.add_argument('calibration')
+    parser.add_argument('--use-file-calib', action='store_true')
+    options = parser.parse_args()
+    stream_angles(options.port, options.calibration, options.use_file_calib)

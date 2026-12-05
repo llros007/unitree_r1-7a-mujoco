@@ -250,6 +250,21 @@ PYTHON=python ./run.sh --control-mode joint --joint-speed 10 --calibration r1-7a
 
 ### SO-101 主臂遥操作
 
+已有本机 SO-101 环境与标定时，可直接启动真机和 MuJoCo 同步显示。
+脚本默认选择 SO-101 的 `5AB9065350` 串口设备、LeRobot Python 和
+`so101_5AB9065350_recal.json` 主臂标定，R1-7A 使用仓库内的标定与调参配置。
+
+```bash
+./run_so101_real.sh
+# 指定跟随目标速度，软件上限为60°/秒
+./run_so101_real.sh --joint-speed 60
+```
+
+启动脚本默认速度为60°/秒。点击 MuJoCo 窗口后按住 Space 跟随，松开保持，
+P 暂停，Esc 退出。可通过 `--port`、`--leader-port`、`--leader-python`、
+`--leader-calib` 参数替换设备和环境路径，也可设置 `ARM_PORT`、
+`LEADER_PORT`、`LEADER_PYTHON`、`LEADER_CALIB` 环境变量。
+
 在项目目录用以下命令连接 SO-101 主臂，并先控制 R1-7A 仿真。把串口、Python 和标定文件路径换成自己的。
 主臂的 Python 环境需安装 LeRobot 和 Feetech SDK。串口也可以使用 `/dev/serial/by-id/` 下的设备路径。
 
@@ -264,7 +279,7 @@ PYTHON=python ./run.sh --control-mode joint --joint-speed 10 --calibration r1-7a
 点击窗口后按住 Space，R1-7A 以限速追向 SO-101 当前角度对应的姿态，主臂可以先摆好再按键。
 松开 Space 或窗口失焦时保持 R1-7A 当前参考。纯仿真从零位起步，真机从反馈姿态开始。
 映射依次为肩旋转→J1、肩抬升→J2、肘弯曲→J4、腕弯曲→J6、腕旋转→J5。J3、J7 保持，
-主臂夹爪不驱动 R1-7A 的夹爪。默认绝对映射是按模型几何和关节行程给出的初值，
+默认绝对映射是按模型几何和关节行程给出的初值，
 例如 SO-101 肘角 −74° 对应 R1-7A J4 约 160° 的伸直姿态。两台机械臂的夹爪轨迹会随机构差异而不同。
 可通过 `--leader-map 路径.json` 更换两点参考。JSON 使用 `shoulder_pan`、`shoulder_lift`、
 `elbow_flex`、`wrist_flex`、`wrist_roll` 五个键，每个值格式为
@@ -284,6 +299,23 @@ PYTHON=python ./run.sh --control-mode joint --joint-speed 10 --calibration r1-7a
 在仿真确认方向后，可把 `--mode sim` 改成 `--mode sync --hardware --port /dev/ttyUSB0 --motor-config motor_config.real_tuned_all.json`，
 并把 `--joint-speed 150` 改成 `--joint-speed 10`。
 主臂串口和 R1-7A 串口必须不同。标定文件须与主臂电机中的标定匹配。
+
+外接 STS3215 夹爪可增加以下参数，使用 `r1-7a_sdk/config/gripper_calib.json` 中
+的手动示教闭合、张开端点。按住 Space 时主臂夹爪连续控制真机开度，松开/P暂停时保持。
+夹爪反馈通过独立进程采集并同步至 MuJoCo，夹爪指令超过250 ms未更新时关闭夹爪力矩。
+当前端点为闭合1200、张开2752，舵机 Homing_Offset=1843，已避开开合行程中的编码器零点。适用于本次示教的舵机安装；旧端点2958/373不可继续使用。其他夹爪需重新测量端点。
+夹爪启动时先关闭力矩并清除内部圈数状态，验证标定后才接收跟随指令；跟踪偏差超过114编码器刻度时停驱动。
+夹爪参考限速700编码器刻度/秒，当前端点间完整行程约2.22秒；舵机速度900、加速度30、扭矩限幅400，退出时恢复原有RAM参数。
+
+```bash
+./run_so101_real.sh \
+  --leader-calib "$HOME/.cache/huggingface/lerobot/calibration/teleoperators/so_leader/7vb_leader_arm.json" \
+  --leader-use-file-calib \
+  --gripper-port /dev/serial/by-id/usb-1a86_USB_Single_Serial_5C93129420-if00 \
+  --gripper-calib r1-7a_sdk/config/gripper_calib.json
+```
+
+`--leader-use-file-calib` 显式按文件解释主臂角度，允许文件与主臂电机中保存的标定不一致。
 
 无窗口自动往返、采集与关节反馈误差报告：见 [自动关节反馈测试](AUTO_JOINT_TEST.zh-CN.md)。
 无额外负载下的 J2/J4 有限积分与前馈试验配置、实测结果和限制：见 [真机调试记录](REAL_TUNING.zh-CN.md)。
@@ -320,7 +352,7 @@ R 从当前姿态缓慢回到七关节零位；连接硬件时从实测关节角
 到位依据为七关节实测角均在±1°内且速度较低，连续20周期；轨迹结束5秒后仍未到位则提示未到零并继续保持目标。
 回零中 P 或 Tab 会取消轨迹并保持，恢复后不会自动继续回零。暂停时按 R 不启动，先按 P 恢复。
 P 冻结当前参考角并清零参考速度，恢复后不执行暂停前积累的旧目标。
-Space 不控制真机夹爪舵机。
+未配置外接夹爪时，Space 只改变仿真夹爪；配置 `--gripper-port`、`--gripper-calib` 后，SO-101 模式按住 Space 同时跟随机械臂和真机夹爪。
 退出可在 MuJoCo 窗口按 Esc 或点关闭，也可在启动终端输入 `q` 后回车。
 窗口中的 Q 是末端上升键，不是退出键。退出和故障停止会中止回零，而不是继续运动到零位。
 

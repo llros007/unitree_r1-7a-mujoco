@@ -1,0 +1,8 @@
+{
+  "id": 1,
+  "model": "sts3215",
+  "model_number": 777,
+  "closed_raw": 1200,
+  "open_raw": 2752,
+  "homing_offset": 1843
+}

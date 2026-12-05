@@ -132,6 +132,36 @@ class TeleopChecks(unittest.TestCase):
         self.assertFalse(parsed.hardware)
         self.assertEqual(parsed.calib, SDK_CALIB.resolve())
 
+    def test_leader_stream_keeps_five_angles_and_separate_gripper_opening(self):
+        from so101_leader import LeaderReader
+
+        reader = LeaderReader.__new__(LeaderReader)
+        reader.latest = None
+        reader.process = SimpleNamespace(stdout=['[1,2,3,4,5,0.7]\n'], poll=lambda: None)
+        reader._read()
+        np.testing.assert_allclose(reader.sample(), np.deg2rad([1, 2, 3, 4, 5]))
+        self.assertAlmostEqual(reader.gripper_sample(), .7)
+
+    def test_gripper_follows_only_with_space_and_preserves_measured_display(self):
+        from real_keyboard import show_measured
+        from xle_gripper import CLOSE_ANGLE, OPEN_ANGLE
+
+        session = Session(self.env, args('sync', hardware=True))
+        commands = []
+        session.leader = SimpleNamespace(gripper_sample=lambda: .8)
+        session.gripper = SimpleNamespace(sample=lambda: .25,
+                                         command=lambda *v: commands.append(v))
+        session.update_gripper()
+        session.control.keys.add(glfw.KEY_SPACE)
+        session.update_gripper()
+        self.env.paused = True
+        session.update_gripper()
+        self.assertEqual(commands, [(.8, False), (.8, True), (.8, False)])
+        show_measured(self.env, np.zeros(7), np.zeros(7))
+        self.assertAlmostEqual(self.env.data.qpos[self.env.gripper_q],
+                               CLOSE_ANGLE + .25 * (OPEN_ANGLE - CLOSE_ANGLE))
+        del self.env.real_gripper_angle
+
     def test_reset_and_tab_rebase_on_hardware_in_both_modes(self):
         for mode in ('sim', 'sync'):
             for key in (glfw.KEY_R, glfw.KEY_TAB):
