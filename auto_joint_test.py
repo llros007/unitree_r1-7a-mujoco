@@ -360,8 +360,11 @@ def run(args, observer=None, stop_event=None, heartbeat=None):
 
             if stop_event.is_set():
                 raise InterruptedError('test cancelled before connecting')
-            bus = Bus(args.bridge, args.port, args.calib, args.feedback_timeout) if args.hardware else SimulationBus(env)
+            bus = (Bus(args.bridge, args.port, args.calib, args.feedback_timeout, joint_limits=env.limits)
+                   if args.hardware else SimulationBus(env))
             report['initial_feedback_info'] = getattr(bus, 'info', {})
+            if args.hardware:
+                report['feedback_turn_offsets_deg'] = np.rad2deg(getattr(bus, 'turn_offsets', np.zeros(7))).tolist()
             # Connection setup may take seconds; scheduling starts only after feedback arrives.
             deadline = time.monotonic()
             measured_start = bus.q.copy()
@@ -396,7 +399,8 @@ def run(args, observer=None, stop_event=None, heartbeat=None):
                 if args.hardware:
                     if stop_event.is_set():
                         raise InterruptedError('test cancelled during planning')
-                    bus = Bus(args.bridge, args.port, args.calib, args.feedback_timeout)
+                    bus = Bus(args.bridge, args.port, args.calib, args.feedback_timeout, joint_limits=env.limits)
+                    report['reconnected_turn_offsets_deg'] = np.rad2deg(getattr(bus, 'turn_offsets', np.zeros(7))).tolist()
                     report['reconnected_q_deg'] = np.rad2deg(bus.q).tolist()
                     if np.max(np.abs(bus.q-measured_start)) > np.deg2rad(.25):
                         raise RuntimeError('starting pose changed by over 0.25 degrees during IK planning')

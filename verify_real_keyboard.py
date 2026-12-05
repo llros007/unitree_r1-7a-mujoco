@@ -375,6 +375,46 @@ class TeleopChecks(unittest.TestCase):
                 bus.stop()
             self.assertIsNotNone(bus.proc.poll())
 
+    def test_bus_turn_alignment_preserves_physical_command_branch(self):
+        initial = np.deg2rad([360, 180, 361.5, 0, 0, -357, 90])
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = Path(tmp)/'fake-turn-bridge'
+            bridge.write_text('#!/usr/bin/env python3\nimport sys\n'
+                + 'print("STATE " + " ".join(str(x) for x in '
+                + repr(initial.tolist() + [0]*14 + [1]*7 + [0]*7) + '), flush=True)\n'
+                + 'for line in sys.stdin:\n'
+                + ' if line.strip()=="STOP": break\n'
+                + ' q=line.split()[:7]\n'
+                + ' print("STATE " + " ".join(q+["0"]*14+["1"]*7+["0"]*7), flush=True)\n')
+            bridge.chmod(0o755)
+            bus = Bus(bridge, '/unused', '/unused', joint_limits=self.env.limits)
+            try:
+                np.testing.assert_allclose(np.rad2deg(bus.q), [0, 180, 1.5, 0, 0, 3, 90], atol=1e-8)
+                target = bus.q.copy()
+                target[2] += np.deg2rad(1)
+                bus.send(target, *[np.zeros(7)]*4)
+                np.testing.assert_allclose(bus.q, target, atol=1e-7)
+                self.assertAlmostEqual(np.rad2deg(bus.raw_q[2]), 362.5, places=4)
+                np.testing.assert_allclose(bus.turn_offsets, np.deg2rad([-360, 0, -360, 0, 0, 360, 0]))
+                raw = bus.raw_q.copy()
+                raw[2] -= 2*np.pi
+                with self.assertRaisesRegex(RuntimeError, '突变'):
+                    bus._assign((raw, bus.dq, bus.tau, bus.mode, bus.err))
+            finally:
+                bus.stop()
+
+    def test_turn_alignment_keeps_invalid_and_ambiguous_readings(self):
+        bus = Bus.__new__(Bus)
+        bus.turn_offsets = np.zeros(7)
+        bus.turns_aligned = False
+        initial = np.deg2rad([0, 0, 361.5, 0, 0, 90, 90])
+        bus._assign((initial, np.zeros(7), np.zeros(7), np.ones(7), np.zeros(7)))
+        limits = self.env.limits.copy()
+        limits[2] = [-2*np.pi, 4*np.pi]
+        bus.align_position_turns(limits)
+        np.testing.assert_allclose(bus.q, initial)
+        self.assertTrue(np.all(bus.turn_offsets == 0))
+
     def test_feedback_info_rejects_stale_or_hot_motors(self):
         bus = FakeBus()
         bus.info = dict(age_s=[.002]*7, driver_temperature_c=[25]*7, winding_temperature_c=[26]*7)

@@ -76,8 +76,10 @@ def parse_state(line):
 
 class Bus:
     """One outstanding request, bounded response wait; only the worker owns this pipe."""
-    def __init__(self, binary, port, calib, timeout=.1):
+    def __init__(self, binary, port, calib, timeout=.1, joint_limits=None):
         self.timeout = timeout
+        self.turn_offsets = np.zeros(7)
+        self.turns_aligned = False
         self.buffer = bytearray()
         self.info = {}
         self.selector = selectors.DefaultSelector()
@@ -88,12 +90,41 @@ class Bus:
         self.selector.register(self.proc.stdout, selectors.EVENT_READ)
         try:
             self._assign(self._read_state(timeout=5.))
+            if joint_limits is not None:
+                self.align_position_turns(joint_limits)
         except Exception:
             self.stop()
             raise
 
     def _assign(self, state):
-        self.q, self.dq, self.tau, self.mode, self.err = state
+        raw_q, dq, tau, mode, err = state
+        q = raw_q + self.turn_offsets
+        if self.turns_aligned and np.any(np.abs(q - self.q) > np.pi):
+            raise RuntimeError('编码器反馈角突变超过180°，停止控制并重新核对圈数与标定')
+        self.raw_q = raw_q.copy()
+        self.q, self.dq, self.tau, self.mode, self.err = q, dq, tau, mode, err
+
+    def align_position_turns(self, joint_limits):
+        """Choose a unique startup turn within model limits and retain that branch."""
+        limits = np.asarray(joint_limits, dtype=float)
+        if (limits.shape != (7, 2) or not np.isfinite(limits).all() or
+                np.any(limits[:, 0] >= limits[:, 1])):
+            raise ValueError('整圈判断需要七轴有限且有效的模型限位')
+        if self.turns_aligned:
+            raise RuntimeError('圈数偏移只能在连接启动时设置一次')
+        tolerance = np.deg2rad(.5)
+        period = 2 * np.pi
+        first = np.ceil((limits[:, 0] - tolerance - self.raw_q) / period)
+        last = np.floor((limits[:, 1] + tolerance - self.raw_q) / period)
+        # Preserve out-of-range or ambiguous readings for the caller's startup
+        # check. Never fold every joint into a generic [-pi, pi] interval.
+        self.turn_offsets = np.where(first == last, first * period, 0.)
+        self.q = self.raw_q + self.turn_offsets
+        self.turns_aligned = True
+        for j in np.flatnonzero(self.turn_offsets):
+            print(f'J{j+1} 启动圈数对齐：原始标定角 {np.rad2deg(self.raw_q[j]):+.3f}°'
+                  f' -> {np.rad2deg(self.q[j]):+.3f}°；'
+                  f'反馈偏移 {np.rad2deg(self.turn_offsets[j]):+.0f}°，下发目标反向补回', flush=True)
 
     def _read_state(self, timeout=None):
         deadline = time.monotonic() + (self.timeout if timeout is None else timeout)
@@ -124,7 +155,7 @@ class Bus:
                 raise RuntimeError('总线状态行过长')
 
     def send(self, q, dq, tau, kp, kd):
-        row = np.concatenate([q, dq, tau, kp, kd])
+        row = np.concatenate([np.asarray(q) - self.turn_offsets, dq, tau, kp, kd])
         if row.shape != (35,) or not np.isfinite(row).all():
             raise ValueError('总线指令必须包含35个有限数值')
         self.proc.stdin.write((' '.join(f'{v:.8g}' for v in row) + '\n').encode())
@@ -494,7 +525,7 @@ class Session:
                 self.control.joint_status = 'Hold SPACE to follow'
             if self.args.hardware:
                 bus = Bus(self.args.bridge, self.args.port, self.args.calib,
-                          timeout=self.args.feedback_timeout)
+                          timeout=self.args.feedback_timeout, joint_limits=self.env.limits)
                 # Do not let the reference filter silently snap an invalid
                 # calibrated measurement onto a model joint limit at startup.
                 tolerance = np.deg2rad(.5)
